@@ -2,7 +2,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{stdin, stdout, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process;
-use std::fs;
 
 use clap::builder::IntoResettable;
 use clap::{
@@ -26,7 +25,13 @@ async fn main() {
         process::exit(1);
     }
 
-    let cwd = std::env::current_dir().expect("Failed to get current directory");
+    let cwd = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("Failed to get current directory: {}", e);
+            process::exit(1);
+        }
+    };
 
     let suffix = option_env!("DURA_VERSION_SUFFIX")
         .map(|v| format!(" @ {}", v))
@@ -203,11 +208,16 @@ async fn main() {
                 .unwrap_or_default()
                 .map(|s| s.to_string())
                 .collect::<Vec<String>>();
-            let max_depth = arg_matches
+            let max_depth = match arg_matches
                 .get_one::<String>("maxdepth")
                 .unwrap_or(&"255".to_string())
-                .parse::<u8>()
-                .expect("Max depth must be between 0-255");
+                .parse::<u8>() {
+                    Ok(depth) => depth,
+                    Err(_) => {
+                        eprintln!("Max depth must be a number between 0 and 255");
+                        process::exit(1);
+                    }
+                };
 
             let watch_config = WatchConfig {
                 include,
@@ -226,15 +236,23 @@ async fn main() {
         }
         Some(("metrics", arg_matches)) => {
             let mut input: Box<dyn Read> = match arg_matches.get_one::<String>("input") {
-                Some(input) => Box::new(
-                    File::open(input).unwrap_or_else(|_| panic!("Couldn't open '{}'", input)),
-                ),
+                Some(input) => match File::open(input) {
+                    Ok(file) => Box::new(file),
+                    Err(e) => {
+                        eprintln!("Couldn't open '{}': {}", input, e);
+                        process::exit(1);
+                    }
+                },
                 None => Box::new(BufReader::new(stdin())),
             };
             let mut output: Box<dyn Write> = match arg_matches.get_one::<String>("output") {
-                Some(output) => Box::new(
-                    File::open(output).unwrap_or_else(|_| panic!("Couldn't open '{}'", output)),
-                ),
+                Some(output) => match File::create(output) {
+                    Ok(file) => Box::new(file),
+                    Err(e) => {
+                        eprintln!("Couldn't create '{}': {}", output, e);
+                        process::exit(1);
+                    }
+                },
                 None => Box::new(BufWriter::new(stdout())),
             };
             if let Err(e) = metrics::get_snapshot_metrics(&mut input, &mut output) {
@@ -248,45 +266,36 @@ async fn main() {
 
 fn watch_dir(path: &std::path::Path, watch_config: WatchConfig) {
     let mut config = Config::load();
-    let path = path
-        .to_str()
-        .expect("The provided path is not valid unicode")
-        .to_string();
+    let path = match path.to_str() {
+        Some(s) => s.to_string(),
+        None => {
+            eprintln!("The provided path is not valid unicode");
+            process::exit(1);
+        }
+    };
 
-    config.set_watch(path, watch_config);
+    if let Err(e) = config.set_watch(path, watch_config) {
+        eprintln!("{}", e);
+        process::exit(1);
+    }
     config.save();
 }
 
 fn unwatch_dir(path: &std::path::Path) {
     let mut config = Config::load();
 
-    // Try to canonicalize the path, if it fails (doesn't exist), use the original path
-    let path_str = match fs::canonicalize(path) {
-        Ok(canonical_path) => canonical_path
-            .to_str()
-            .expect("The provided path is not valid unicode")
-            .to_string(),
-        Err(_) => path
-            .to_str()
-            .expect("The provided path is not valid unicode")
-            .to_string(),
+    let path_str = match path.to_str() {
+        Some(s) => s.to_string(),
+        None => {
+            eprintln!("The provided path is not valid unicode");
+            process::exit(1);
+        }
     };
 
-    // Find non-existent paths
-    let removed_paths: Vec<String> = config.repos
-        .keys()
-        .filter(|p| !Path::new(p).exists())
-        .cloned()
-        .collect();
-
-    // Remove non-existent paths
-    for path in removed_paths {
-        config.repos.remove(&path);
-        println!("Removed non-existent path: {}", path);
+    if let Err(e) = config.set_unwatch(path_str) {
+        eprintln!("{}", e);
+        process::exit(1);
     }
-
-    // Handle the specifically requested path
-    config.set_unwatch(path_str);
     config.save();
 }
 
@@ -300,12 +309,13 @@ fn check_if_user() -> bool {
     true
 }
 
-/// kills running dura poller
+/// Stops the running dura poller.
 ///
-/// poller's check to make sure that their pid is the same as the pid
-/// found in config, and if they are not the same they exit. This
-/// function does not actually kill a poller but instead indicates
-/// that any living poller should exit during their next check.
+/// The poller checks to make sure that its pid is the same as the pid
+/// found in the runtime lock file. If they are not the same, it will exit.
+/// This function does not actually kill the poller process, but rather
+/// clears the pid from the lock file, which will cause the poller to
+/// exit on its next check.
 fn kill() {
     let mut runtime_lock = RuntimeLock::load();
     runtime_lock.pid = None;

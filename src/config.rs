@@ -99,8 +99,8 @@ impl Config {
         }
     }
 
-    pub fn default_path() -> PathBuf {
-        Self::get_dura_config_home().join("config.toml")
+    pub fn default_path() -> Result<PathBuf> {
+        Ok(Self::get_dura_config_home()?.join("config.toml"))
     }
 
     /// Location of all config. By default
@@ -110,24 +110,26 @@ impl Config {
     /// Windows :   %AppData%\Roaming\dura
     ///
     /// This can be overridden by setting DURA_CONFIG_HOME environment variable.
-    fn get_dura_config_home() -> PathBuf {
+    fn get_dura_config_home() -> Result<PathBuf> {
         // The environment variable lets us run tests independently, but I'm sure someone will come
         // up with another reason to use it.
         if let Ok(env_var) = env::var("DURA_CONFIG_HOME") {
             if !env_var.is_empty() {
-                return env_var.into();
+                return Ok(env_var.into());
             }
         }
 
         dirs::config_dir()
-            .expect("Could not find your config directory. The default is ~/.config/dura but it can also \
-                be controlled by setting the DURA_CONFIG_HOME environment variable.")
-            .join("dura")
+            .map(|dir| dir.join("dura"))
+            .ok_or_else(|| "Could not find your config directory. The default is ~/.config/dura but it can also be controlled by setting the DURA_CONFIG_HOME environment variable.".into())
     }
 
     /// Load Config from default path
     pub fn load() -> Self {
-        Self::load_file(Self::default_path().as_path()).unwrap_or_else(|_| Self::empty())
+        match Self::default_path() {
+            Ok(path) => Self::load_file(&path).unwrap_or_else(|_| Self::empty()),
+            Err(_) => Self::empty(),
+        }
     }
 
     pub fn load_file(path: &Path) -> Result<Self> {
@@ -142,22 +144,30 @@ impl Config {
 
     /// Save config to disk in ~/.config/dura/config.toml
     pub fn save(&self) {
-        self.save_to_path(Self::default_path().as_path())
+        match Self::default_path() {
+            Ok(path) => self.save_to_path(&path),
+            Err(e) => eprintln!("Error getting default path: {}", e),
+        }
     }
 
-    pub fn create_dir(path: &Path) {
+    pub fn create_dir(path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
             create_dir_all(dir)
-                .unwrap_or_else(|_| panic!("Failed to create directory at `{}`.\
+                .map_err(|e| format!("Failed to create directory at `{}`: {}. \
                     Dura stores its configuration in `{}/config.toml`, \
                     where you can instruct dura to watch patterns of Git repositories, among other things. \
-                    See https://github.com/tkellogg/dura for more information.", dir.display(), path.display()))
+                    See https://github.com/tkellogg/dura for more information.", dir.display(), e, path.display()).into())
+        } else {
+            Ok(())
         }
     }
 
     /// Attempts to create parent dirs, serialize `self` as TOML and write to disk.
     pub fn save_to_path(&self, path: &Path) {
-        Self::create_dir(path);
+        if let Err(e) = Self::create_dir(path) {
+            eprintln!("{}", e);
+            return;
+        }
 
         let config_string = match toml::to_string(self) {
             Ok(v) => v,
@@ -173,36 +183,37 @@ impl Config {
         }
     }
 
-    pub fn set_watch(&mut self, path: String, cfg: WatchConfig) {
-        let abs_path = fs::canonicalize(path).expect("The provided path is not a directory");
-        let abs_path = abs_path
-            .to_str()
-            .expect("The provided path is not valid unicode");
+    pub fn set_watch(&mut self, path: String, cfg: WatchConfig) -> Result<()> {
+        let abs_path = fs::canonicalize(&path)
+            .map_err(|e| format!("The provided path '{}' is not a directory: {}", path, e))?;
+        let abs_path_str = abs_path.to_str()
+            .ok_or("The provided path is not valid unicode")?;
 
-        if self.repos.contains_key(abs_path) {
-            println!("{abs_path} is already being watched")
+        if self.repos.contains_key(abs_path_str) {
+            Err(format!("{} is already being watched", abs_path_str).into())
         } else {
-            self.repos.insert(abs_path.to_string(), Rc::new(cfg));
-            println!("Started watching {abs_path}")
+            self.repos.insert(abs_path_str.to_string(), Rc::new(cfg));
+            println!("Started watching {abs_path_str}");
+            Ok(())
         }
     }
 
-    pub fn set_unwatch(&mut self, path: String) {
-        let abs_path = fs::canonicalize(path).expect("The provided path is not a directory");
-        let abs_path = abs_path
-            .to_str()
-            .expect("The provided path is not valid unicode")
-            .to_string();
+    pub fn set_unwatch(&mut self, path: String) -> Result<()> {
+        let abs_path = fs::canonicalize(&path)
+            .map_err(|e| format!("The provided path '{}' is not a directory: {}", path, e))?;
+        let abs_path_str = abs_path.to_str()
+            .ok_or("The provided path is not valid unicode")?;
 
-        match self.repos.remove(&abs_path) {
+        match self.repos.remove(abs_path_str) {
             Some(_) => {
-                println!("Stopped watching {abs_path}");
+                println!("Stopped watching {abs_path_str}");
+                Ok(())
             }
-            None => println!("{abs_path} is not being watched"),
+            None => Err(format!("{abs_path_str} is not being watched").into()),
         }
     }
 
-    pub fn git_repos(&self) -> GitRepoIter {
+    pub fn git_repos(&self) -> GitRepoIter<'_> {
         GitRepoIter::new(self)
     }
 
@@ -211,31 +222,32 @@ impl Config {
         let mut latest_commit_id = None;
         let mut latest_time = 0;
 
-        let mut cmd = std::process::Command::new("git");
-        cmd.current_dir(repo.path().parent().unwrap_or(repo.path()));
-        cmd.args(&["log", "--all", "--format=%H %s"]);
-        
-        if let Ok(output) = cmd.output() {
-            if let Ok(output_str) = String::from_utf8(output.stdout) {
-                for line in output_str.lines() {
-                    if line.ends_with("dura auto-backup") {
-                        backup_count += 1;
-                        if let Some(hash) = line.split_whitespace().next() {
-                            if let Ok(oid) = git2::Oid::from_str(hash) {
-                                if let Ok(commit) = repo.find_commit(oid) {
-                                    let commit_time = commit.time().seconds();
-                                    if commit_time > latest_time {
-                                        latest_time = commit_time;
-                                        latest_commit_id = Some(oid.to_string());
-                                    }
-                                }
+        let mut revwalk = match repo.revwalk() {
+            Ok(rw) => rw,
+            Err(_) => return (0, None, 0),
+        };
+
+        if let Err(_) = revwalk.push_glob("refs/heads/*") {
+            return (0, None, 0);
+        }
+
+        for oid in revwalk {
+            if let Ok(oid) = oid {
+                if let Ok(commit) = repo.find_commit(oid) {
+                    if let Some(message) = commit.message() {
+                        if message.ends_with("dura auto-backup") {
+                            backup_count += 1;
+                            let commit_time = commit.time().seconds();
+                            if commit_time > latest_time {
+                                latest_time = commit_time;
+                                latest_commit_id = Some(oid.to_string());
                             }
                         }
                     }
                 }
             }
         }
-        
+
         (backup_count, latest_commit_id, latest_time)
     }
 
