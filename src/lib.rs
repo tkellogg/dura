@@ -6,4 +6,5 @@ pub mod logger;
 pub mod metrics;
 pub mod poll_guard;
 pub mod poller;
+pub mod repo_status;
 pub mod snapshots;

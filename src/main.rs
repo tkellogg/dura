@@ -28,13 +28,13 @@ async fn main() {
     let cwd = match std::env::current_dir() {
         Ok(dir) => dir,
         Err(e) => {
-            eprintln!("Failed to get current directory: {}", e);
+            eprintln!("Failed to get current directory: {e}");
             process::exit(1);
         }
     };
 
     let suffix = option_env!("DURA_VERSION_SUFFIX")
-        .map(|v| format!(" @ {}", v))
+        .map(|v| format!(" @ {v}"))
         .unwrap_or_else(|| String::from(""));
 
     let version = format!("{}{}", crate_version!(), suffix);
@@ -103,7 +103,7 @@ async fn main() {
                     .required(false)
                     .action(clap::builder::ArgAction::Set)
                     .value_parser(value_parser!(String))
-                    .default_value(&"255".to_string())
+                    .default_value("255".to_string())
                     .num_args(0..=1)
                     .help("Determines the depth to recurse into when scanning directories")
                 )
@@ -239,7 +239,7 @@ async fn main() {
                 Some(input) => match File::open(input) {
                     Ok(file) => Box::new(file),
                     Err(e) => {
-                        eprintln!("Couldn't open '{}': {}", input, e);
+                        eprintln!("Couldn't open '{input}': {e}");
                         process::exit(1);
                     }
                 },
@@ -249,14 +249,14 @@ async fn main() {
                 Some(output) => match File::create(output) {
                     Ok(file) => Box::new(file),
                     Err(e) => {
-                        eprintln!("Couldn't create '{}': {}", output, e);
+                        eprintln!("Couldn't create '{output}': {e}");
                         process::exit(1);
                     }
                 },
                 None => Box::new(BufWriter::new(stdout())),
             };
             if let Err(e) = metrics::get_snapshot_metrics(&mut input, &mut output) {
-                eprintln!("Failed: {}", e);
+                eprintln!("Failed: {e}");
                 process::exit(1);
             }
         }
@@ -275,7 +275,7 @@ fn watch_dir(path: &std::path::Path, watch_config: WatchConfig) {
     };
 
     if let Err(e) = config.set_watch(path, watch_config) {
-        eprintln!("{}", e);
+        eprintln!("{e}");
         process::exit(1);
     }
     config.save();
@@ -293,13 +293,13 @@ fn unwatch_dir(path: &std::path::Path) {
     };
 
     if let Err(e) = config.set_unwatch(path_str) {
-        eprintln!("{}", e);
+        eprintln!("{e}");
         process::exit(1);
     }
     config.save();
 }
 
-#[cfg(all(unix))]
+#[cfg(unix)]
 fn check_if_user() -> bool {
     sudo::check() != sudo::RunningAs::Root
 }

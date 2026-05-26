@@ -4,7 +4,7 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::{env, fs};
-use std::time::{SystemTime, Duration};
+use std::time::SystemTime;
 use chrono::{DateTime, Local};
 use git2::Repository;
 use std::io::IsTerminal;
@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::git_repo_iter::GitRepoIter;
 use crate::database::RuntimeLock;
+use crate::repo_status::RepoStatus;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -146,7 +147,7 @@ impl Config {
     pub fn save(&self) {
         match Self::default_path() {
             Ok(path) => self.save_to_path(&path),
-            Err(e) => eprintln!("Error getting default path: {}", e),
+            Err(e) => eprintln!("Error getting default path: {e}"),
         }
     }
 
@@ -165,7 +166,7 @@ impl Config {
     /// Attempts to create parent dirs, serialize `self` as TOML and write to disk.
     pub fn save_to_path(&self, path: &Path) {
         if let Err(e) = Self::create_dir(path) {
-            eprintln!("{}", e);
+            eprintln!("{e}");
             return;
         }
 
@@ -185,12 +186,12 @@ impl Config {
 
     pub fn set_watch(&mut self, path: String, cfg: WatchConfig) -> Result<()> {
         let abs_path = fs::canonicalize(&path)
-            .map_err(|e| format!("The provided path '{}' is not a directory: {}", path, e))?;
+            .map_err(|e| format!("The provided path '{path}' is not a directory: {e}"))?;
         let abs_path_str = abs_path.to_str()
             .ok_or("The provided path is not valid unicode")?;
 
         if self.repos.contains_key(abs_path_str) {
-            Err(format!("{} is already being watched", abs_path_str).into())
+            Err(format!("{abs_path_str} is already being watched").into())
         } else {
             self.repos.insert(abs_path_str.to_string(), Rc::new(cfg));
             println!("Started watching {abs_path_str}");
@@ -200,7 +201,7 @@ impl Config {
 
     pub fn set_unwatch(&mut self, path: String) -> Result<()> {
         let abs_path = fs::canonicalize(&path)
-            .map_err(|e| format!("The provided path '{}' is not a directory: {}", path, e))?;
+            .map_err(|e| format!("The provided path '{path}' is not a directory: {e}"))?;
         let abs_path_str = abs_path.to_str()
             .ok_or("The provided path is not valid unicode")?;
 
@@ -217,7 +218,7 @@ impl Config {
         GitRepoIter::new(self)
     }
 
-    fn count_backups(&self, repo: &Repository) -> (usize, Option<String>, i64) {
+    pub fn count_backups(&self, repo: &Repository) -> (usize, Option<String>, i64) {
         let mut backup_count = 0;
         let mut latest_commit_id = None;
         let mut latest_time = 0;
@@ -227,21 +228,19 @@ impl Config {
             Err(_) => return (0, None, 0),
         };
 
-        if let Err(_) = revwalk.push_glob("refs/heads/*") {
+        if revwalk.push_glob("refs/heads/*").is_err() {
             return (0, None, 0);
         }
 
-        for oid in revwalk {
-            if let Ok(oid) = oid {
-                if let Ok(commit) = repo.find_commit(oid) {
-                    if let Some(message) = commit.message() {
-                        if message.ends_with("dura auto-backup") {
-                            backup_count += 1;
-                            let commit_time = commit.time().seconds();
-                            if commit_time > latest_time {
-                                latest_time = commit_time;
-                                latest_commit_id = Some(oid.to_string());
-                            }
+        for oid in revwalk.flatten() {
+            if let Ok(commit) = repo.find_commit(oid) {
+                if let Some(message) = commit.message() {
+                    if message.ends_with("dura auto-backup") {
+                        backup_count += 1;
+                        let commit_time = commit.time().seconds();
+                        if commit_time > latest_time {
+                            latest_time = commit_time;
+                            latest_commit_id = Some(oid.to_string());
                         }
                     }
                 }
@@ -269,15 +268,15 @@ impl Config {
                         let hours = (duration.as_secs() % 86400) / 3600;
                         let minutes = (duration.as_secs() % 3600) / 60;
                         if days > 0 {
-                            format!("{}d {}h", days, hours)
+                            format!("{days}d {hours}h")
                         } else if hours > 0 {
-                            format!("{}h {}m", hours, minutes)
+                            format!("{hours}h {minutes}m")
                         } else {
-                            format!("{}m", minutes)
+                            format!("{minutes}m")
                         }
                     })
                     .unwrap_or_else(|| "unknown time".to_string());
-                println!("Server: Running (PID: {}, Uptime: {})", pid, uptime);
+                println!("Server: Running (PID: {pid}, Uptime: {uptime})");
             },
             None => println!("Server: Not running"),
         }
@@ -288,69 +287,56 @@ impl Config {
         let mut repos_with_changes = 0;
         let mut inaccessible_repos = 0;
 
-        for (path, _config) in &self.repos {
-            let path = PathBuf::from(path);
-            if !path.exists() {
+        for (path, config) in &self.repos {
+            let status = RepoStatus::from_path(Path::new(path), Rc::clone(config), self);
+            if !status.exists || !status.is_git_repo {
                 inaccessible_repos += 1;
-                println!("{} {}: Not found", error, path.display());
+                if !status.exists {
+                    println!("{error} {}: Not found", status.path.display());
+                } else {
+                    println!("{error} {}: Not a git repository", status.path.display());
+                }
                 continue;
             }
 
-            match Repository::open(&path) {
-                Ok(repo) => {
-                    let has_changes = repo.statuses(Some(git2::StatusOptions::new()
-                        .include_untracked(true)
-                        .include_ignored(false)
-                        .include_unmodified(false)))
-                        .map(|statuses| !statuses.is_empty())
-                        .unwrap_or(false);
-                    
-                    if has_changes {
-                        repos_with_changes += 1;
-                    }
-
-                    let (backup_count, latest_commit_id, latest_time) = self.count_backups(&repo);
-                    total_backups += backup_count;
-                    
-                    let commit_info = latest_commit_id
-                        .map(|id| format!(" [{}]", &id[..7]))
-                        .unwrap_or_default();
-                    
-                    let time_info = if latest_time > 0 {
-                        let time = SystemTime::UNIX_EPOCH + 
-                                 Duration::from_secs(latest_time as u64);
-                        let datetime: DateTime<Local> = time.into();
-                        format!(" @ {}", datetime.format("%Y%m%d-%H%M%S"))
-                    } else {
-                        String::new()
-                    };
-                    
-                    println!("{}{}: {} backups{}{}{}", 
-                        if has_changes { modified } else { ok },
-                        path.display(),
-                        backup_count,
-                        commit_info,
-                        time_info,
-                        if has_changes { " (uncommitted changes)" } else { "" }
-                    );
-                }
-                Err(_) => {
-                    inaccessible_repos += 1;
-                    println!("{} {}: Not a git repository", error, path.display());
-                }
+            let has_changes = status.has_uncommitted_changes();
+            if has_changes {
+                repos_with_changes += 1;
             }
+
+            total_backups += status.backup_count;
+            
+            let commit_info = status.latest_commit_id
+                .as_ref()
+                .map(|id| format!(" [{}]", &id[..7]))
+                .unwrap_or_default();
+            
+            let time_info = if let Some(last_backup) = status.last_backup {
+                let datetime: DateTime<Local> = last_backup.into();
+                format!(" @ {}", datetime.format("%Y%m%d-%H%M%S"))
+            } else {
+                String::new()
+            };
+            
+            println!("{}{}: {} backups{}{}{}", 
+                if has_changes { modified } else { ok },
+                status.path.display(),
+                status.backup_count,
+                commit_info,
+                time_info,
+                if has_changes { " (uncommitted changes)" } else { "" }
+            );
         }
 
         println!("\nOverall Status:");
-        println!("Watching {} repositories ({} accessible)", 
-                total_repos, 
+        println!("Watching {total_repos} repositories ({} accessible)", 
                 total_repos - inaccessible_repos);
-        println!("Total backups: {}", total_backups);
+        println!("Total backups: {total_backups}");
         if repos_with_changes > 0 {
-            println!("Repositories with uncommitted changes: {}", repos_with_changes);
+            println!("Repositories with uncommitted changes: {repos_with_changes}");
         }
         if inaccessible_repos > 0 {
-            println!("Inaccessible repositories: {}", inaccessible_repos);
+            println!("Inaccessible repositories: {inaccessible_repos}");
         }
     }
 
@@ -359,80 +345,54 @@ impl Config {
         let [ok, modified, error, warning, info, time, stats, folder] = symbols;
 
         for (path, config) in &self.repos {
-            let path = PathBuf::from(path);
-            println!("{} {}", folder, path.display());
+            let status = RepoStatus::from_path(Path::new(path), Rc::clone(config), self);
+            println!("{folder} {}", status.path.display());
 
-            if !path.exists() {
-                println!("  {} Path does not exist", error);
+            if !status.exists {
+                println!("  {error} Path does not exist");
                 continue;
             }
 
-            match Repository::open(&path) {
-                Ok(repo) => {
-                    println!("  {} Valid Git repository", ok);
-                    
-                    match repo.statuses(Some(git2::StatusOptions::new()
-                        .include_untracked(true)
-                        .include_ignored(false)
-                        .include_unmodified(false))) 
-                    {
-                        Ok(statuses) => {
-                            let mut has_changes = false;
-                            for entry in statuses.iter() {
-                                let status = entry.status();
-                                if status.is_wt_new() || 
-                                   status.is_wt_modified() || 
-                                   status.is_wt_deleted() ||
-                                   status.is_index_new() ||
-                                   status.is_index_modified() ||
-                                   status.is_index_deleted() {
-                                    if let Some(path) = entry.path() {
-                                        println!("  {} Change detected: {} ({:?})", 
-                                               modified, path, status);
-                                    }
-                                    has_changes = true;
-                                }
-                            }
-
-                            if has_changes {
-                                println!("  {} Has uncommitted changes", warning);
-                            } else {
-                                println!("  {} No uncommitted changes", ok);
-                            }
-                        }
-                        Err(e) => println!("  {} Unable to check repository status: {}", 
-                                         warning, e),
-                    }
-
-                    let (backup_count, latest_commit_id, latest_time) = self.count_backups(&repo);
-                    if backup_count > 0 {
-                        if let Some(id) = latest_commit_id {
-                            let time_sys = SystemTime::UNIX_EPOCH + 
-                                     Duration::from_secs(latest_time as u64);
-                            let datetime: DateTime<Local> = time_sys.into();
-                            println!("  {} Last backup: {} ({})", 
-                                   time,
-                                   datetime.format("%Y-%m-%d %H:%M:%S"),
-                                   &id[..7]);
-                        }
-                        println!("  {} Total backups: {}", stats, backup_count);
-                    } else {
-                        println!("  {} No backups found", info);
-                    }
-
-                    // Print watch configuration
-                    println!("  Watch Configuration:");
-                    if config.include.is_empty() {
-                        println!("    Include: All files");
-                    } else {
-                        println!("    Include: {:?}", config.include);
-                    }
-                    println!("    Max depth: {}\n", config.max_depth);
-                }
-                Err(e) => {
-                    println!("  {} Not a valid git repository: {}\n", error, e);
-                }
+            if !status.is_git_repo {
+                let err_msg = status.git_error.as_deref().unwrap_or("Path is not a git repository");
+                println!("  {error} Not a valid git repository: {err_msg}\n");
+                continue;
             }
+
+            println!("  {ok} Valid Git repository");
+            
+            for file in &status.changed_files {
+                println!("  {modified} Change detected: {} ({:?})", file.path, file.status);
+            }
+
+            if status.has_uncommitted_changes() {
+                println!("  {warning} Has uncommitted changes");
+            } else {
+                println!("  {ok} No uncommitted changes");
+            }
+
+            if status.backup_count > 0 {
+                if let Some(id) = &status.latest_commit_id {
+                    if let Some(last_backup) = status.last_backup {
+                        let datetime: DateTime<Local> = last_backup.into();
+                        println!("  {time} Last backup: {} ({})", 
+                               datetime.format("%Y-%m-%d %H:%M:%S"),
+                               &id[..7]);
+                    }
+                }
+                println!("  {stats} Total backups: {}", status.backup_count);
+            } else {
+                println!("  {info} No backups found");
+            }
+
+            // Print watch configuration
+            println!("  Watch Configuration:");
+            if status.watch_config.include.is_empty() {
+                println!("    Include: All files");
+            } else {
+                println!("    Include: {:?}", status.watch_config.include);
+            }
+            println!("    Max depth: {}\n", status.watch_config.max_depth);
         }
     }
 }
