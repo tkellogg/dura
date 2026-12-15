@@ -70,8 +70,9 @@ jobs:
           ${{ github.workspace }}\target\release\dura.exe kill
 
       - name: Upload Binary
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v7
         with:
           name: dura-${{ matrix.binary-suffix }}_${{ github.sha }}
-          path: ${{ github.workspace }}/target/release/dura
+          path: ${{ format('{0}/target/release/dura{1}', github.workspace, matrix.os == 'windows-latest' && '.exe' || '') }}
+          if-no-files-found: error
 
