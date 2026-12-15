@@ -74,7 +74,7 @@ pub fn capture(path: &Path) -> Result<Option<CaptureStatus>, Error> {
 
     let committer = Signature::now(&get_git_author(&repo), &get_git_email(&repo))?;
     let oid = repo.commit(
-        Some(&format!("refs/heads/{}", &branch_name)),
+        Some(&format!("refs/heads/{}", branch_name)),
         &committer,
         &committer,
         message,
